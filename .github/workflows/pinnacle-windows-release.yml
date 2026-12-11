@@ -1,0 +1,121 @@
+name: Pinnacle Windows Secure Installers & Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Tag de release (ex: windows-v1.0.0)"
+        required: true
+        default: "windows-v1.0.0"
+      release_name:
+        description: "Titre de la release"
+        required: true
+        default: "Pinnacle Windows Secure Installers"
+      prerelease:
+        description: "Marquer comme pré-release ?"
+        required: false
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "windows-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract ZIP if needed and locate build-windows.ps1
+        id: locate
+        shell: pwsh
+        run: |
+          $script = Get-ChildItem -Recurse -Filter "build-windows.ps1" | Select-Object -First 1
+
+          if (-not $script) {
+            $zip = Get-ChildItem -Recurse -Filter "*.zip" | Select-Object -First 1
+            if ($zip) {
+              Write-Host "Archive ZIP détectée ($($zip.Name)), extraction..."
+              Expand-Archive -Path $zip.FullName -DestinationPath "_extracted" -Force
+              $script = Get-ChildItem -Path "_extracted" -Recurse -Filter "build-windows.ps1" | Select-Object -First 1
+            }
+          }
+
+          if (-not $script) {
+            throw "Fichier build-windows.ps1 introuvable."
+          }
+
+          $rootDir = $script.Directory.Parent.FullName
+          Write-Host "Dossier racine détecté : $rootDir"
+          "project_root=$rootDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Fix Inno Setup directive in .iss files
+        shell: pwsh
+        working-directory: ${{ steps.locate.outputs.project_root }}
+        run: |
+          Get-ChildItem -Recurse -Filter "*.iss" | ForEach-Object {
+            $content = Get-Content $_.FullName -Raw
+            if ($content -match "ArchitecturesInstallMode") {
+              Write-Host "Correction de ArchitecturesInstallMode dans $($_.FullName)"
+              $content = $content -replace "ArchitecturesInstallMode", "ArchitecturesInstallIn64BitMode"
+              Set-Content -Path $_.FullName -Value $content -NoNewline
+            }
+          }
+
+      - name: Build installers
+        shell: pwsh
+        working-directory: ${{ steps.locate.outputs.project_root }}
+        run: .\windows-installer\build-windows.ps1
+
+      - name: Collect generated installers
+        shell: pwsh
+        working-directory: ${{ steps.locate.outputs.project_root }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\release-assets" | Out-Null
+          $installers = Get-ChildItem -Path "windows-installer\output" -Filter "*.exe" -ErrorAction SilentlyContinue
+          if (-not $installers) {
+            $installers = Get-ChildItem -Recurse -Filter "*Setup*.exe"
+          }
+          if (-not $installers) {
+            throw "Aucun installateur .exe trouvé."
+          }
+          foreach ($file in $installers) {
+            Write-Host "Installateur prêt : $($file.FullName)"
+            Copy-Item -Path $file.FullName -Destination "$env:GITHUB_WORKSPACE\release-assets\$($file.Name)" -Force
+          }
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pinnacle-Windows-Installers
+          path: release-assets/*.exe
+          if-no-files-found: error
+
+      - name: Determine release tag and title
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+            $title = "Pinnacle Windows $tag"
+          } else {
+            $tag = "${{ inputs.tag_name }}"
+            $title = "${{ inputs.release_name }}"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "title=$title" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.title }}
+          prerelease: ${{ inputs.prerelease || false }}
+          generate_release_notes: true
+          files: release-assets/*.exe
+          
